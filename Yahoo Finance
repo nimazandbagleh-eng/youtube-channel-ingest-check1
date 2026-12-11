@@ -4,6 +4,12 @@ import subprocess
 import sys
 
 
+import importlib
+import json
+import subprocess
+import sys
+
+
 DEFAULT_CHANNEL_URL = "https://www.youtube.com/@YahooFinance"
 
 
@@ -27,13 +33,19 @@ def extract_info_safe(
     target_url: str,
     extract_flat: bool = False,
     skip_download: bool = True,
+    playlist_end: int | None = None,
 ) -> list[dict]:
     opts = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": skip_download,
         "extract_flat": extract_flat,
+        "socket_timeout": 15,
+        "retries": 2,
     }
+    if playlist_end is not None:
+        opts["playlistend"] = playlist_end
+
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(target_url, download=not skip_download)
 
@@ -49,7 +61,13 @@ def extract_info_safe(
 
 def get_recent_videos(yt_dlp, channel_url: str, limit: int = 5) -> list[dict]:
     videos_tab = channel_url.rstrip("/") + "/videos"
-    entries = extract_info_safe(yt_dlp, videos_tab, extract_flat=True, skip_download=True)
+    entries = extract_info_safe(
+        yt_dlp,
+        videos_tab,
+        extract_flat=True,
+        skip_download=True,
+        playlist_end=limit,
+    )
 
     results = []
     for item in entries[:limit]:
