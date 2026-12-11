@@ -1,120 +1,114 @@
 import json
-import os
 import subprocess
-from googleapiclient.discovery import build
 
 
-DEFAULT_CHANNEL_URL = "http://www.youtube.com/channel/UCPFskIzFclgXhmLWbwSL5uA"
+DEFAULT_CHANNEL_URL = "https://www.youtube.com/@ecoiran"
 
 
-def get_client(api_key: str):
-    return build("youtube", "v3", developerKey=api_key)
+def run_yt_dlp_json(target_url: str, flat_playlist: bool = False, timeout: int = 40) -> list[dict]:
+    cmd = ["yt-dlp", "--skip-download", "--no-warnings", "-J"]
+    if flat_playlist:
+        cmd.append("--flat-playlist")
+    cmd.append(target_url)
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        err = proc.stderr.strip()[:250] if proc.stderr else "yt-dlp failed"
+        raise RuntimeError(f"yt-dlp error: {err}")
+
+    data = json.loads(proc.stdout)
+    if isinstance(data, dict) and "entries" in data:
+        return [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+    if isinstance(data, dict):
+        return [data]
+    return []
 
 
-def get_uploads_playlist(yt, channel_id: str) -> tuple[str | None, str | None]:
-    res = yt.channels().list(part="snippet,contentDetails", id=channel_id).execute()
-    items = res.get("items", [])
-    if not items:
-        return None, None
-    title = items[0]["snippet"]["title"]
-    uploads_id = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
-    return title, uploads_id
+def get_recent_videos(channel_url: str, limit: int = 5) -> list[dict]:
+    videos_tab = channel_url.rstrip("/") + "/videos"
+    entries = run_yt_dlp_json(videos_tab, flat_playlist=True, timeout=45)
 
-
-def get_recent_videos(yt, playlist_id: str, limit: int = 10) -> list[dict]:
-    res = (
-        yt.playlistItems()
-        .list(part="snippet,contentDetails", playlistId=playlist_id, maxResults=limit)
-        .execute()
-    )
-    videos = []
-    for item in res.get("items", []):
-        vid = item["contentDetails"]["videoId"]
-        videos.append(
+    results = []
+    for item in entries[:limit]:
+        vid = item.get("id")
+        url = item.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else None)
+        if not url:
+            continue
+        results.append(
             {
                 "video_id": vid,
-                "url": f"https://www.youtube.com/watch?v={vid}",
-                "title": item["snippet"]["title"],
-                "published_at": item["snippet"]["publishedAt"],
+                "url": url,
+                "title": item.get("title"),
+                "duration_sec": item.get("duration"),
             }
         )
-    return videos
+    return results
 
 
-def has_caption_tracks(yt, video_id: str) -> bool:
-    res = yt.captions().list(part="snippet", videoId=video_id).execute()
-    return len(res.get("items", [])) > 0
-
-
-def check_media_stream(video_url: str) -> dict:
-    # Check technical stream accessibility without downloading media
+def inspect_video(video_url: str) -> dict:
     try:
-        proc = subprocess.run(
-            ["yt-dlp", "--skip-download", "--no-warnings", "-J", video_url],
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            data = json.loads(proc.stdout)
+        items = run_yt_dlp_json(video_url, flat_playlist=False, timeout=35)
+        if not items:
             return {
-                "stream_reachable": True,
-                "duration_sec": data.get("duration"),
-                "ext": data.get("ext"),
-                "error": None,
+                "stream_reachable": False,
+                "has_manual_captions": False,
+                "has_auto_captions": False,
+                "has_any_captions": False,
+                "caption_languages": [],
+                "ext": None,
+                "error": "No video metadata returned",
             }
+
+        info = items[0]
+        manual_subs = info.get("subtitles") or {}
+        auto_subs = info.get("automatic_captions") or {}
+        langs = sorted(set(manual_subs.keys()) | set(auto_subs.keys()))
+
         return {
-            "stream_reachable": False,
-            "duration_sec": None,
-            "ext": None,
-            "error": proc.stderr.strip()[:200],
+            "stream_reachable": True,
+            "title": info.get("title"),
+            "upload_date": info.get("upload_date"),
+            "duration_sec": info.get("duration"),
+            "ext": info.get("ext"),
+            "has_manual_captions": len(manual_subs) > 0,
+            "has_auto_captions": len(auto_subs) > 0,
+            "has_any_captions": len(langs) > 0,
+            "caption_languages": langs,
+            "error": None,
         }
     except Exception as exc:
         return {
             "stream_reachable": False,
-            "duration_sec": None,
+            "has_manual_captions": False,
+            "has_auto_captions": False,
+            "has_any_captions": False,
+            "caption_languages": [],
             "ext": None,
-            "error": str(exc),
+            "error": str(exc)[:250],
         }
 
 
 def run_channel_audit(
-    channel_id: str = "UCPFskIzFclgXhmLWbwSL5uA",
     channel_url: str = DEFAULT_CHANNEL_URL,
     sample_size: int = 5,
-    api_key: str | None = None,
 ) -> dict:
-    key = api_key or os.getenv("YOUTUBE_API_KEY")
-    if not key:
-        raise RuntimeError("Missing YOUTUBE_API_KEY environment variable")
-
-    yt = get_client(key)
-    title, uploads_id = get_uploads_playlist(yt, channel_id)
-    videos = get_recent_videos(yt, uploads_id, limit=sample_size) if uploads_id else []
-
+    videos = get_recent_videos(channel_url, limit=sample_size)
     records = []
+
     for v in videos:
-        captions_found = has_caption_tracks(yt, v["video_id"])
-        stream_info = check_media_stream(v["url"])
-        records.append(
-            {
-                **v,
-                "has_captions": captions_found,
-                **stream_info,
-            }
-        )
+        details = inspect_video(v["url"])
+        merged = {**v, **details}
+        records.append(merged)
 
     return {
-        "channel_name": title or "اکوایران - ECOIRAN",
-        "channel_id": channel_id,
         "channel_url": channel_url,
         "sampled_count": len(records),
-        "videos_with_captions": sum(1 for r in records if r["has_captions"]),
-        "streams_reachable": sum(1 for r in records if r["stream_reachable"]),
+        "videos_with_captions": sum(1 for r in records if r.get("has_any_captions")),
+        "streams_reachable": sum(1 for r in records if r.get("stream_reachable")),
         "items": records,
     }
 
 
 if __name__ == "__main__":
-    report = run_channel_audit(sample_size=5)
+    report = run_channel_audit(channel_url=DEFAULT_CHANNEL_URL, sample_size=5)
     print(json.dumps(report, ensure_ascii=False, indent=2))
